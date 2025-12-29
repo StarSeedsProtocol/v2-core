@@ -1,6 +1,8 @@
 {
   "compilerVersion": "./node_modules/solc",
   "outputType": "all",
+  "sourceDirectory": "./contracts",
+  "outputDirectory": "./build",
   "compilerOptions": {
     "outputSelection": {
       "*": {
@@ -20,5 +22,8 @@
       "enabled": true,
       "runs": 999999
     }
-  }
+  },
+  "excludePaths": [
+    "contracts/v3/**"
+  ]
 }
