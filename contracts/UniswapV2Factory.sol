@@ -6,6 +6,7 @@ import './UniswapV2Pair.sol';
 contract UniswapV2Factory is IUniswapV2Factory {
     address public feeTo;
     address public feeToSetter;
+    uint8 public adminFeePercent; // percentage of swap fees (out of 100)
 
     mapping(address => mapping(address => address)) public getPair;
     address[] public allPairs;
@@ -14,6 +15,7 @@ contract UniswapV2Factory is IUniswapV2Factory {
 
     constructor(address _feeToSetter) public {
         feeToSetter = _feeToSetter;
+        adminFeePercent = 16; // 16% of 0.3% = 0.048% to protocol (leaving 0.252% to LPs)
     }
 
     function allPairsLength() external view returns (uint) {
@@ -45,5 +47,11 @@ contract UniswapV2Factory is IUniswapV2Factory {
     function setFeeToSetter(address _feeToSetter) external {
         require(msg.sender == feeToSetter, 'UniswapV2: FORBIDDEN');
         feeToSetter = _feeToSetter;
+    }
+
+    function setAdminFeePercent(uint8 _adminFeePercent) external {
+        require(msg.sender == feeToSetter, 'UniswapV2: FORBIDDEN');
+        require(_adminFeePercent <= 100, 'UniswapV2: INVALID_FEE');
+        adminFeePercent = _adminFeePercent;
     }
 }

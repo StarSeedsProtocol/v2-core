@@ -27,6 +27,10 @@ contract UniswapV2Pair is IUniswapV2Pair, UniswapV2ERC20 {
     uint public price1CumulativeLast;
     uint public kLast; // reserve0 * reserve1, as of immediately after the most recent liquidity event
 
+    // Admin fee collection
+    uint112 private adminFees0;
+    uint112 private adminFees1;
+
     uint private unlocked = 1;
     modifier lock() {
         require(unlocked == 1, 'UniswapV2: LOCKED');
@@ -39,6 +43,11 @@ contract UniswapV2Pair is IUniswapV2Pair, UniswapV2ERC20 {
         _reserve0 = reserve0;
         _reserve1 = reserve1;
         _blockTimestampLast = blockTimestampLast;
+    }
+
+    function getAdminFees() external view returns (uint112 _adminFees0, uint112 _adminFees1) {
+        _adminFees0 = adminFees0;
+        _adminFees1 = adminFees1;
     }
 
     function _safeTransfer(address token, address to, uint value) private {
@@ -57,6 +66,7 @@ contract UniswapV2Pair is IUniswapV2Pair, UniswapV2ERC20 {
         address indexed to
     );
     event Sync(uint112 reserve0, uint112 reserve1);
+    event AdminFeesCollected(uint amount0, uint amount1, address indexed to);
 
     constructor() public {
         factory = msg.sender;
@@ -111,8 +121,8 @@ contract UniswapV2Pair is IUniswapV2Pair, UniswapV2ERC20 {
         (uint112 _reserve0, uint112 _reserve1,) = getReserves(); // gas savings
         uint balance0 = IERC20(token0).balanceOf(address(this));
         uint balance1 = IERC20(token1).balanceOf(address(this));
-        uint amount0 = balance0.sub(_reserve0);
-        uint amount1 = balance1.sub(_reserve1);
+        uint amount0 = balance0.sub(_reserve0).sub(adminFees0);
+        uint amount1 = balance1.sub(_reserve1).sub(adminFees1);
 
         bool feeOn = _mintFee(_reserve0, _reserve1);
         uint _totalSupply = totalSupply; // gas savings, must be defined here since totalSupply can update in _mintFee
@@ -125,7 +135,7 @@ contract UniswapV2Pair is IUniswapV2Pair, UniswapV2ERC20 {
         require(liquidity > 0, 'UniswapV2: INSUFFICIENT_LIQUIDITY_MINTED');
         _mint(to, liquidity);
 
-        _update(balance0, balance1, _reserve0, _reserve1);
+        _update(balance0.sub(adminFees0), balance1.sub(adminFees1), _reserve0, _reserve1);
         if (feeOn) kLast = uint(reserve0).mul(reserve1); // reserve0 and reserve1 are up-to-date
         emit Mint(msg.sender, amount0, amount1);
     }
@@ -141,8 +151,8 @@ contract UniswapV2Pair is IUniswapV2Pair, UniswapV2ERC20 {
 
         bool feeOn = _mintFee(_reserve0, _reserve1);
         uint _totalSupply = totalSupply; // gas savings, must be defined here since totalSupply can update in _mintFee
-        amount0 = liquidity.mul(balance0) / _totalSupply; // using balances ensures pro-rata distribution
-        amount1 = liquidity.mul(balance1) / _totalSupply; // using balances ensures pro-rata distribution
+        amount0 = liquidity.mul(balance0.sub(adminFees0)) / _totalSupply; // using balances ensures pro-rata distribution
+        amount1 = liquidity.mul(balance1.sub(adminFees1)) / _totalSupply; // using balances ensures pro-rata distribution
         require(amount0 > 0 && amount1 > 0, 'UniswapV2: INSUFFICIENT_LIQUIDITY_BURNED');
         _burn(address(this), liquidity);
         _safeTransfer(_token0, to, amount0);
@@ -150,7 +160,7 @@ contract UniswapV2Pair is IUniswapV2Pair, UniswapV2ERC20 {
         balance0 = IERC20(_token0).balanceOf(address(this));
         balance1 = IERC20(_token1).balanceOf(address(this));
 
-        _update(balance0, balance1, _reserve0, _reserve1);
+        _update(balance0.sub(adminFees0), balance1.sub(adminFees1), _reserve0, _reserve1);
         if (feeOn) kLast = uint(reserve0).mul(reserve1); // reserve0 and reserve1 are up-to-date
         emit Burn(msg.sender, amount0, amount1, to);
     }
@@ -176,26 +186,58 @@ contract UniswapV2Pair is IUniswapV2Pair, UniswapV2ERC20 {
         uint amount0In = balance0 > _reserve0 - amount0Out ? balance0 - (_reserve0 - amount0Out) : 0;
         uint amount1In = balance1 > _reserve1 - amount1Out ? balance1 - (_reserve1 - amount1Out) : 0;
         require(amount0In > 0 || amount1In > 0, 'UniswapV2: INSUFFICIENT_INPUT_AMOUNT');
-        { // scope for reserve{0,1}Adjusted, avoids stack too deep errors
-        uint balance0Adjusted = balance0.mul(1000).sub(amount0In.mul(3));
-        uint balance1Adjusted = balance1.mul(1000).sub(amount1In.mul(3));
+        
+        {
+        // Calculate admin fees
+        uint8 adminFeePercent = IUniswapV2Factory(factory).adminFeePercent();
+        uint adminFee0 = amount0In.mul(adminFeePercent).mul(3) / 100000; // 3 is the fee numerator
+        uint adminFee1 = amount1In.mul(adminFeePercent).mul(3) / 100000;
+        
+        // Accumulate admin fees
+        adminFees0 = uint112(uint(adminFees0).add(adminFee0));
+        adminFees1 = uint112(uint(adminFees1).add(adminFee1));
+        
+        // Adjust balances for K check
+        uint balance0Adjusted = balance0.mul(1000).sub(amount0In.mul(3)).sub(uint(adminFees0).mul(1000));
+        uint balance1Adjusted = balance1.mul(1000).sub(amount1In.mul(3)).sub(uint(adminFees1).mul(1000));
         require(balance0Adjusted.mul(balance1Adjusted) >= uint(_reserve0).mul(_reserve1).mul(1000**2), 'UniswapV2: K');
         }
 
-        _update(balance0, balance1, _reserve0, _reserve1);
+        _update(balance0.sub(adminFees0), balance1.sub(adminFees1), _reserve0, _reserve1);
         emit Swap(msg.sender, amount0In, amount1In, amount0Out, amount1Out, to);
+    }
+
+    function collectAdminFees() external lock {
+        address feeTo = IUniswapV2Factory(factory).feeTo();
+        require(feeTo != address(0), 'UniswapV2: NO_FEE_ADDRESS');
+        
+        uint112 _adminFees0 = adminFees0;
+        uint112 _adminFees1 = adminFees1;
+        
+        if (_adminFees0 > 0) {
+            adminFees0 = 0;
+            _safeTransfer(token0, feeTo, _adminFees0);
+        }
+        if (_adminFees1 > 0) {
+            adminFees1 = 0;
+            _safeTransfer(token1, feeTo, _adminFees1);
+        }
+        
+        emit AdminFeesCollected(_adminFees0, _adminFees1, feeTo);
     }
 
     // force balances to match reserves
     function skim(address to) external lock {
         address _token0 = token0; // gas savings
         address _token1 = token1; // gas savings
-        _safeTransfer(_token0, to, IERC20(_token0).balanceOf(address(this)).sub(reserve0));
-        _safeTransfer(_token1, to, IERC20(_token1).balanceOf(address(this)).sub(reserve1));
+        _safeTransfer(_token0, to, IERC20(_token0).balanceOf(address(this)).sub(reserve0).sub(adminFees0));
+        _safeTransfer(_token1, to, IERC20(_token1).balanceOf(address(this)).sub(reserve1).sub(adminFees1));
     }
 
     // force reserves to match balances
     function sync() external lock {
-        _update(IERC20(token0).balanceOf(address(this)), IERC20(token1).balanceOf(address(this)), reserve0, reserve1);
+        uint balance0 = IERC20(token0).balanceOf(address(this));
+        uint balance1 = IERC20(token1).balanceOf(address(this));
+        _update(balance0.sub(adminFees0), balance1.sub(adminFees1), reserve0, reserve1);
     }
 }
